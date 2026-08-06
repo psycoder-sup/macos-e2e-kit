@@ -143,24 +143,64 @@ enum AXPerform {
         return AXActionResult(identifier: identifier ?? "(focused)", role: "AXTextField", label: nil, value: text)
     }
 
+    /// The named keys whose UNMODIFIED form is a text-editing instruction rather than a shortcut:
+    /// commit, cancel, move focus, erase, insert a space. Modified forms (⌘⏎, ⇧⏎, ⌥⌫ …) are ordinary
+    /// shortcut candidates and are NOT in scope here — see `key(name:modifiers:)` for why the
+    /// distinction is drawn on the bare form only.
+    private static let plainEditingKeyNames: Set<String> = [
+        "return", "enter", "escape", "esc", "tab", "delete", "backspace", "space",
+    ]
+
     /// Sends a named key (+ modifiers) to the key window (e.g. return+command to submit, escape to dismiss,
-    /// tab to move focus). Modifier combos (e.g. ⌘↵) are tried first as a key equivalent — SwiftUI's
-    /// `.keyboardShortcut` is handled by the responder chain's `performKeyEquivalent`, and a synthesized
-    /// event alone via `sendEvent` won't fire it. If the key equivalent doesn't handle it (or there are
-    /// no modifiers), falls back to a plain key event (first responder's onSubmit/insertText).
+    /// tab to move focus, or a bare-letter view shortcut like `n`).
+    ///
+    /// ROUTING RULE, in one sentence: a key is offered to the key-equivalent passes first — menu, then
+    /// window — UNLESS it is a bare editing key (`plainEditingKeyNames` with no modifiers), which goes
+    /// straight to plain delivery. Whatever no pass claims falls through to `send(...)` regardless.
+    ///
+    /// Why the passes, and in that order. SwiftUI's `.keyboardShortcut` — menu commands AND bare-letter
+    /// view shortcuts alike — is matched by `performKeyEquivalent`, never by a plain `sendEvent`, so a
+    /// bridge that only ever sent plain events could not fire a shortcut at all. Menu comes first because
+    /// `NSApp.mainMenu.performKeyEquivalent` is the ONLY path that reaches a **menu** command such as ⌘N
+    /// (`window.performKeyEquivalent` walks just the window's own view hierarchy and never consults
+    /// `NSApp.mainMenu`), and because firing a menu item's action directly neither activates the app nor
+    /// reorders windows — which is what keeps this inside BackgroundDrivenMode. The window pass then
+    /// covers view-level shortcuts, including the bare letters a deck of cards binds.
+    ///
+    /// Why bare editing keys are EXEMPT. A focused text field's Return means "commit this field", and it
+    /// has to reach the first responder's `onSubmit`/`insertText` to mean that. But a window's view
+    /// hierarchy may simultaneously hold a view-level `.keyboardShortcut(.return)` — an unrelated default
+    /// action elsewhere on screen — and `window.performKeyEquivalent` matches by key, not by focus, so it
+    /// happily claims the press and the focused field never sees it. Measured on this app: with the
+    /// sidebar's project add row focused, a bare Return was claimed by the WINDOW pass (the clarify
+    /// deck's `.return` "Do it now" card), the field's `onSubmit` never ran, and the row stayed open.
+    /// Escape, Tab, Delete and Space are exempted for the same reason and not because each was observed
+    /// failing: their unmodified contract is editing, so a shortcut has no business intercepting them.
+    /// This is also the pre-existing contract restored rather than a new invention — before the
+    /// equivalent passes existed, EVERY flag-less key went straight to `send(...)`, which is the
+    /// behaviour the editing-heavy suites were all green against.
+    ///
+    /// The exemption is deliberately narrow: it is keyed on the bare form only, so ⌘⏎ / ⇧⏎ and friends
+    /// still take the passes, and it leaves bare LETTERS alone, so a deck's `n`/`p`/`w`/`s` shortcuts
+    /// still get their window pass. A letter has no editing meaning to preempt — when nothing claims it,
+    /// it falls through to `send(...)` and lands as text anyway, which is exactly how a focused note
+    /// editor swallows a decision letter instead of triaging.
     @MainActor
     static func key(name: String, modifiers: [String]) throws -> AXActionResult {
         let window = try keyWindow()
         let (keyCode, characters) = try keyCodeAndCharacters(for: name)
         let flags = modifierFlags(modifiers)
+        let isPlainEditingKey = flags.isEmpty && plainEditingKeyNames.contains(name.lowercased())
         var handled = false
-        if !flags.isEmpty,
-           let down = NSEvent.keyEvent(
-               with: .keyDown, location: .zero, modifierFlags: flags,
-               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-               context: nil, characters: characters, charactersIgnoringModifiers: characters,
-               isARepeat: false, keyCode: keyCode) {
-            handled = window.performKeyEquivalent(with: down)
+        if !isPlainEditingKey, let down = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: false, keyCode: keyCode) {
+            handled = NSApp.mainMenu?.performKeyEquivalent(with: down) ?? false
+            if !handled {
+                handled = window.performKeyEquivalent(with: down)
+            }
         }
         if !handled {
             send(characters: characters, ignoring: characters, keyCode: keyCode, flags: flags, to: window)
@@ -170,11 +210,34 @@ enum AXPerform {
     }
 
     /// The window to receive key events. Never activates the app or reorders windows — a driven app must
-    /// not steal the user's focus (see BackgroundDrivenMode). `makeKey()` grants app-local key status,
-    /// which is all the responder chain needs to accept synthesized events while the app stays backgrounded.
+    /// not steal the user's focus (see BackgroundDrivenMode). `makeKey()` grants app-local key status
+    /// where AppKit will grant it, which is all the responder chain needs to accept synthesized events
+    /// while the app stays backgrounded.
+    ///
+    /// Kept convergent with `macos-e2e-kit` 0.5.0's copy of this file. A consumer that vendors this file
+    /// by hand, rather than re-onboarding through the kit's own skill, should track that version and
+    /// re-diff on every kit upgrade — nothing enforces convergence automatically.
+    ///
+    /// A visible key-capable panel comes BEFORE `mainWindow` in the fallback chain. A backgrounded app
+    /// often has NO key window at all (`NSApp.keyWindow` is nil; AppKit refuses key status to an inactive
+    /// app unless the window is a `.nonactivatingPanel`, and that exception is exactly the one a quiet
+    /// driven app must not use — such a panel receives the USER's real keystrokes). A transient panel put
+    /// up by the app is nonetheless where the focused element lives, so keys belong to it; falling through
+    /// to `mainWindow` would send Esc past an open panel to the window behind it. Delivery does not need
+    /// key status: `send(...)` posts through `NSWindow.sendEvent`, which rides the target window's own
+    /// responder chain.
     @MainActor
     private static func keyWindow() throws -> NSWindow {
-        let window = NSApp.keyWindow ?? NSApp.mainWindow ?? WindowCapture.targetWindows().first
+        // `windows`, NOT `orderedWindows`, even though the latter's documented front-to-back order
+        // would pick better between two open panels: `orderedWindows` drops a fully transparent
+        // window, which is exactly what a quiet driven panel is (`alphaValue = 0`). Measured — with
+        // `orderedWindows` here, Esc fell through to the main window and a repeat-key E2E gate hung
+        // at "capture panel dismissed" 6 runs out of 6. Inline in the `??` chain so the scan is
+        // skipped on the common path where a key window already exists.
+        let window = NSApp.keyWindow
+            ?? NSApp.windows.first { $0.isVisible && $0 is NSPanel && $0.canBecomeKey }
+            ?? NSApp.mainWindow
+            ?? WindowCapture.targetWindows().first
         guard let window else {
             throw DebugBridgeError.performFailed("No window found to send key events to (no window).")
         }
